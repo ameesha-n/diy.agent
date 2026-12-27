@@ -1,6 +1,6 @@
 {
   "name": "diy.agent",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Your DIY terminal coding agent, powered by Gemini",
   "scripts": {
     "build": "tsc && chmod +x dist/cli.js",
@@ -36,7 +36,9 @@
   "files": [
     "dist",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "docs/EXTENSIONS.md",
+    "examples"
   ],
   "engines": {
     "node": ">=22"

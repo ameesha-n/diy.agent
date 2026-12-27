@@ -19,6 +19,7 @@ Most coding agents are huge codebases that are hard to learn from. diy.agent is 
 - **Four simple tools.** `read_file`, `write_file`, `edit_file` and `bash`. That's enough for real coding work, because `bash` covers search, git, tests and package installs.
 - **Safe by default.** It asks before running any command or changing files outside the current folder.
 - **Doesn't fall over.** It retries when Gemini is busy, switches to a backup model when one is overloaded or out of quota, and explains every problem in plain words.
+- **Extensible.** Add tools, slash commands, safety hooks and even other AIs (OpenAI, local models via Ollama) with a single `.js` file.
 - **Nice to use.** Streaming replies, command history, slash commands, and an input box pinned to the bottom of the window.
 
 ## Install
@@ -67,6 +68,7 @@ You can also provide the key with the `GEMINI_API_KEY` environment variable inst
 | `/model <name>` | Switch Gemini model (saved as your default) |
 | `/auto` | Toggle running commands without asking |
 | `/key` | Set a new API key |
+| `/extensions` | List extensions and what they added |
 | `/exit` | Quit |
 
 | Key | Action |
@@ -78,6 +80,30 @@ You can also provide the key with the `GEMINI_API_KEY` environment variable inst
 | `Ctrl+C` twice | Quit |
 
 When diy.agent wants to run a command, answer **`y`** (yes), **`a`** (yes, and stop asking this session) or **`n`** (no).
+
+## Extensions
+
+Drop a `.js` file into `~/.diy-agent/extensions/` and it can add:
+
+| | Example |
+| --- | --- |
+| **Tools** the AI can use | `web_fetch` to read web pages |
+| **Slash commands** | `/standup` to summarise your recent git work |
+| **Hooks** before and after every tool call | Block `sudo` and force-pushes, log every command |
+| **Providers** (other AIs) | `/model ollama/qwen3` to run a local model, `/model openai/gpt-5-mini` |
+
+```js
+// ~/.diy-agent/extensions/hello.js
+export default function (api) {
+  api.registerCommand({
+    name: "hello",
+    description: "Say hi",
+    run: (args, ctx) => ctx.print(`Hi from ${ctx.cwd}!`),
+  });
+}
+```
+
+Four ready-made extensions are in [`examples/extensions`](examples/extensions). Read the [extension guide](docs/EXTENSIONS.md) to write your own.
 
 ## How it works
 
@@ -107,7 +133,11 @@ src/
 ├── cli.ts        Entry point: checks the Node version, then loads main
 ├── main.tsx      Parses flags; starts the UI or --print mode
 ├── agent.ts      The agent loop: streaming, retries, fallback model, compaction
-├── tools.ts      Tool definitions (what Gemini sees) and implementations (what runs)
+├── types.ts      The neutral message format, tool/provider types, the extension API
+├── extensions.ts Registry of tools, commands, providers and hooks; the extension loader
+├── providers/
+│   └── gemini.ts Gemini adapter: neutral messages <-> Gemini's format
+├── tools.ts      The four built-in tools
 ├── errors.ts     Turns API errors into plain-English messages
 ├── config.ts     Loads and saves ~/.diy-agent/config.json
 ├── format.ts     Gradient logo and light Markdown for the terminal
@@ -121,7 +151,7 @@ Start reading at `agent.ts` → `run()`. That one function is the whole idea.
 
 - **Free-tier limits.** Free Gemini keys allow only a small number of requests per day for each model (for example, 20). One task can take several requests, so you'll hit the limit quickly. diy.agent switches to a backup model when that happens. For everyday use, turn on billing in Google AI Studio.
 - **It runs real commands** with your permissions. Keep approvals on, and use it in folders that are committed to git so you can undo changes with `git checkout .`.
-- **Gemini only, for now.** Other providers are on the roadmap.
+- **Gemini is built in.** Other AIs come from provider extensions, such as the OpenAI-compatible example (OpenAI, Ollama, LM Studio, Groq, OpenRouter).
 
 ## Develop
 
@@ -138,7 +168,8 @@ npm link            # the diy.agent command now runs your local copy
 ## Roadmap
 
 - [ ] Show diffs for file edits
-- [ ] More providers (OpenAI, Anthropic, local models)
+- [x] Extensions: tools, commands, hooks and providers
+- [ ] A built-in Anthropic provider
 - [ ] Project memory (a notes file the agent reads on start)
 - [ ] Stream command output live while it runs
 

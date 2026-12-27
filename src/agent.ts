@@ -1,7 +1,8 @@
 import os from "node:os";
-import { FunctionCallingConfigMode, GoogleGenAI, type Content, type FunctionCall, type Part } from "@google/genai";
 import { classifyError, type FriendlyError } from "./errors.js";
-import { needsApproval, runTool, toolDeclarations } from "./tools.js";
+import type { Registry } from "./extensions.js";
+import { truncate } from "./tools.js";
+import type { AssistantPart, Message, Provider, ToolResult, UserPart } from "./types.js";
 
 export type AgentEvent =
   | { type: "thinking" }
@@ -11,6 +12,7 @@ export type AgentEvent =
   | { type: "retry"; attempt: number; maxAttempts: number; waitSec: number; reason: string }
   | { type: "model_switch"; from: string; to: string; reason: string }
   | { type: "usage"; promptTokens: number }
+  | { type: "warn"; text: string }
   | { type: "compacting" }
   | { type: "compacted" };
 
@@ -28,7 +30,8 @@ export type RunResult =
   | { status: "error"; error: FriendlyError };
 
 export interface AgentOptions {
-  apiKey: string;
+  registry: Registry;
+  /** "gemini-3.5-flash", or "<provider>/<model>" for a provider added by an extension. */
   model: string;
   fallbackModel?: string;
   cwd: string;
@@ -36,7 +39,7 @@ export interface AgentOptions {
 }
 
 const MAX_TURNS = 100; // safety stop for one task
-const MAX_ATTEMPTS = 5; // tries per model call when Gemini is busy or unreachable
+const MAX_ATTEMPTS = 5; // tries per model call when the provider is busy or unreachable
 const COMPACT_AT_TOKENS = 400_000; // summarise the conversation after a task once it gets this big
 
 const COMPACT_PROMPT = `Summarise our conversation so far so that you can continue the work without the full history.
@@ -60,8 +63,8 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 export class Agent {
-  private ai: GoogleGenAI;
-  context: Content[] = [];
+  readonly registry: Registry;
+  context: Message[] = [];
   model: string;
   fallbackModel?: string;
   cwd: string;
@@ -69,15 +72,11 @@ export class Agent {
   promptTokens = 0;
 
   constructor(opts: AgentOptions) {
-    this.ai = new GoogleGenAI({ apiKey: opts.apiKey });
+    this.registry = opts.registry;
     this.model = opts.model;
     this.fallbackModel = opts.fallbackModel;
     this.cwd = opts.cwd;
     this.autoApprove = opts.autoApprove;
-  }
-
-  setApiKey(apiKey: string): void {
-    this.ai = new GoogleGenAI({ apiKey });
   }
 
   /** Forget the conversation. */
@@ -86,8 +85,34 @@ export class Agent {
     this.promptTokens = 0;
   }
 
+  /** "openai/gpt-5" -> the openai provider + "gpt-5". No prefix -> Gemini. */
+  resolveModel(model = this.model): { provider: Provider; modelName: string } {
+    const slash = model.indexOf("/");
+    if (slash > 0) {
+      const name = model.slice(0, slash);
+      const provider = this.registry.providers.get(name);
+      if (!provider) {
+        const friendly: FriendlyError = {
+          kind: "model_not_found",
+          title: `There's no provider called "${name}".`,
+          hint: `Install an extension that adds it (see /extensions), or switch with /model gemini-3.5-flash.`,
+          retryable: false,
+          detail: model,
+        };
+        throw Object.assign(new Error(friendly.title), { friendly });
+      }
+      return { provider, modelName: model.slice(slash + 1) };
+    }
+    return { provider: this.registry.providers.get("gemini")!, modelName: model };
+  }
+
+  private classify(err: unknown, provider?: Provider): FriendlyError {
+    return provider?.classifyError?.(err) ?? classifyError(err, provider?.label ?? provider?.name ?? "Gemini");
+  }
+
   private systemPrompt(): string {
     const shell = process.env.SHELL || (process.platform === "win32" ? "cmd.exe" : "/bin/sh");
+    const extraTools = [...this.registry.tools.values()].filter((t) => t.source !== "built-in");
     return `You are diy.agent, a coding agent running in the user's terminal.
 Working directory: ${this.cwd}
 OS: ${os.platform()} ${os.release()} | Shell: ${shell} | Today: ${new Date().toDateString()}
@@ -98,8 +123,10 @@ How to work:
 - After making changes, verify them when it makes sense: run the build, the tests, or the program.
 - Commands are non-interactive with a 2-minute timeout. Never start servers or watchers that don't exit; pass flags like -y to avoid prompts.
 - Stay inside the working directory unless the user asks otherwise. Never run destructive commands (rm -rf, git reset --hard, git push --force) unless the user explicitly asked for them.
-- If a tool fails, read the error and adapt. If the user declines an action, don't retry it; ask what they'd like instead.
-- If a request is ambiguous, ask one short clarifying question instead of guessing.
+- If a tool fails, read the error and adapt. If the user declines or a tool call is blocked, don't retry it; ask what they'd like instead.
+- If a request is ambiguous, ask one short clarifying question instead of guessing.${
+      extraTools.length ? `\n- Extra tools are available from extensions: ${extraTools.map((t) => t.name).join(", ")}. Use them when they fit.` : ""
+    }
 
 How to reply:
 - Be concise and plain. Use light Markdown: short bullets, \`inline code\`, fenced code blocks for code.
@@ -107,27 +134,27 @@ How to reply:
   }
 
   /** Add user content, merging into the previous message if it is also from the user. */
-  private pushUser(parts: Part[]): void {
+  private pushUser(parts: UserPart[]): void {
     const last = this.context.at(-1);
-    if (last?.role === "user") last.parts = [...(last.parts ?? []), ...parts];
-    else this.context.push({ role: "user", parts });
+    if (last?.role === "user") last.content = [...last.content, ...parts];
+    else this.context.push({ role: "user", content: parts });
   }
 
   /** The agent loop: ask the model, run the tools it asks for, repeat until it stops asking. */
   async run(task: string, hooks: RunHooks, signal: AbortSignal): Promise<RunResult> {
-    this.pushUser([{ text: task }]);
+    this.pushUser([{ type: "text", text: task }]);
     try {
       for (let turn = 0; turn < MAX_TURNS; turn++) {
-        const parts = await this.callModel(hooks, signal);
-        this.context.push({ role: "model", parts });
+        const reply = await this.callModel(hooks, signal);
+        this.context.push(reply);
 
-        const calls = parts.filter((p) => p.functionCall).map((p) => p.functionCall as FunctionCall);
+        const calls = reply.content.filter((p): p is Extract<AssistantPart, { type: "tool_call" }> => p.type === "tool_call");
         if (calls.length === 0) {
           if (this.promptTokens > COMPACT_AT_TOKENS) await this.compact(hooks, signal);
           return { status: "done" };
         }
 
-        const results: Part[] = [];
+        const results: UserPart[] = [];
         for (const call of calls) results.push(await this.executeCall(call, hooks, signal));
         this.pushUser(results);
         if (signal.aborted) return { status: "aborted" };
@@ -135,80 +162,144 @@ How to reply:
       return { status: "max_turns" };
     } catch (err) {
       if (signal.aborted) return { status: "aborted" };
-      return { status: "error", error: classifyError(err) };
+      return { status: "error", error: this.classify(err, this.safeProvider()) };
     }
   }
 
-  private async executeCall(call: FunctionCall, hooks: RunHooks, signal: AbortSignal): Promise<Part> {
-    const name = call.name ?? "unknown";
-    const args = (call.args ?? {}) as Record<string, unknown>;
-    const respond = (output: string): Part => ({ functionResponse: { id: call.id, name, response: { output } } });
+  private safeProvider(): Provider | undefined {
+    try {
+      return this.resolveModel().provider;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async executeCall(
+    call: Extract<AssistantPart, { type: "tool_call" }>,
+    hooks: RunHooks,
+    signal: AbortSignal,
+  ): Promise<UserPart> {
+    const { name, args } = call;
+    const result = (output: string, ok: boolean): UserPart => ({ type: "tool_result", callId: call.id, name, output, isError: !ok });
 
     // Every call the model made must get an answer, even if we stop early.
-    if (signal.aborted) return respond("Skipped: the user interrupted.");
+    if (signal.aborted) return result("Skipped: the user interrupted.", false);
 
     hooks.onEvent({ type: "tool_start", name, args });
-    if (!this.autoApprove && needsApproval(name, args, this.cwd)) {
-      const answer = await hooks.approve({ name, args });
-      if (answer === "always") this.autoApprove = true;
-      if (answer === "no") {
-        hooks.onEvent({ type: "tool_end", name, args, ok: false, output: "Declined by you" });
-        return respond("The user declined this action. Don't retry it; ask them what they'd like to do instead.");
+    const finish = (ok: boolean, output: string, shown = output) => {
+      hooks.onEvent({ type: "tool_end", name, args, ok, output: shown });
+      return result(output, ok);
+    };
+
+    const tool = this.registry.tools.get(name);
+    if (!tool) return finish(false, `Error: there is no tool called "${name}".`);
+
+    // Extensions can block a call before it runs (e.g. a safety guard).
+    for (const hook of this.registry.beforeToolCall) {
+      try {
+        const verdict = await hook.fn({ name, args, cwd: this.cwd });
+        if (verdict && typeof verdict === "object" && "block" in verdict) {
+          const reason = String(verdict.block || "blocked");
+          return finish(false, `Blocked by the ${hook.source} extension: ${reason}. Don't retry this; ask the user what to do.`, `Blocked by ${hook.source}: ${reason}`);
+        }
+      } catch (err) {
+        hooks.onEvent({ type: "warn", text: `The ${hook.source} extension failed in beforeToolCall: ${(err as Error).message}` });
       }
     }
-    if (signal.aborted) {
-      hooks.onEvent({ type: "tool_end", name, args, ok: false, output: "Interrupted" });
-      return respond("Skipped: the user interrupted.");
-    }
 
-    const result = await runTool(name, args, { cwd: this.cwd, signal });
-    hooks.onEvent({ type: "tool_end", name, args, ok: result.ok, output: result.output });
-    return respond(result.output);
+    const needs = typeof tool.needsApproval === "function" ? tool.needsApproval(args, this.cwd) : Boolean(tool.needsApproval);
+    if (!this.autoApprove && needs) {
+      const answer = await hooks.approve({ name, args });
+      if (answer === "always") this.autoApprove = true;
+      if (answer === "no") return finish(false, "The user declined this action. Don't retry it; ask them what they'd like to do instead.", "Declined by you");
+    }
+    if (signal.aborted) return finish(false, "Skipped: the user interrupted.", "Interrupted");
+
+    let outcome: ToolResult;
+    try {
+      const value = await tool.execute(args, { cwd: this.cwd, signal });
+      outcome = typeof value === "string" ? { ok: true, output: value } : { ok: Boolean(value?.ok), output: String(value?.output ?? "") };
+    } catch (err) {
+      outcome = { ok: false, output: `Error: ${(err as Error).message}` };
+    }
+    outcome.output = truncate(outcome.output || "(no output)");
+
+    for (const hook of this.registry.afterToolCall) {
+      try {
+        await hook.fn({ name, args, ok: outcome.ok, output: outcome.output, cwd: this.cwd });
+      } catch (err) {
+        hooks.onEvent({ type: "warn", text: `The ${hook.source} extension failed in afterToolCall: ${(err as Error).message}` });
+      }
+    }
+    return finish(outcome.ok, outcome.output);
   }
 
-  /** One streamed model call, with retries, backoff and a fallback model. */
-  private async callModel(hooks: RunHooks, signal: AbortSignal): Promise<Part[]> {
+  /** Stream one reply from the current provider, collecting it into the neutral format. */
+  private async streamOnce(
+    hooks: Pick<RunHooks, "onEvent">,
+    signal: AbortSignal,
+    opts: { toolChoice?: "auto" | "none"; extraUser?: string; silent?: boolean } = {},
+  ): Promise<Extract<Message, { role: "assistant" }>> {
+    const { provider, modelName } = this.resolveModel();
+    const silent = opts.silent ?? Boolean(opts.extraUser);
+    const messages: Message[] = opts.extraUser
+      ? [...this.context, { role: "user", content: [{ type: "text", text: opts.extraUser }] }]
+      : this.context;
+    const content: AssistantPart[] = [];
+    let raw: unknown;
+    let finishReason: string | undefined;
+
+    for await (const ev of provider.stream({
+      model: modelName,
+      system: this.systemPrompt(),
+      messages,
+      tools: [...this.registry.tools.values()],
+      signal,
+      toolChoice: opts.toolChoice ?? "auto",
+    })) {
+      if (ev.type === "text") {
+        const last = content.at(-1);
+        if (last?.type === "text") last.text += ev.text;
+        else content.push({ type: "text", text: ev.text });
+        if (!silent) hooks.onEvent({ type: "text", delta: ev.text });
+      } else if (ev.type === "tool_call") {
+        content.push({ type: "tool_call", id: ev.id, name: ev.name, args: ev.args ?? {} });
+      } else if (ev.type === "usage") {
+        this.promptTokens = ev.inputTokens;
+      } else if (ev.type === "done") {
+        raw = ev.raw;
+        finishReason = ev.finishReason;
+      }
+    }
+    hooks.onEvent({ type: "usage", promptTokens: this.promptTokens });
+
+    if (content.length === 0) {
+      const note = `(The model sent back an empty reply${finishReason ? `, reason: ${finishReason}` : ""}. Try rephrasing.)`;
+      if (!silent) hooks.onEvent({ type: "text", delta: note });
+      return { role: "assistant", content: [{ type: "text", text: note }] };
+    }
+    return {
+      role: "assistant",
+      content,
+      providerData: raw !== undefined ? { provider: provider.name, model: modelName, raw } : undefined,
+    };
+  }
+
+  /** One model call, with retries, backoff and a fallback model. */
+  private async callModel(hooks: RunHooks, signal: AbortSignal): Promise<Extract<Message, { role: "assistant" }>> {
     let attempt = 0;
     let switched = false;
     while (true) {
       attempt++;
       try {
         hooks.onEvent({ type: "thinking" });
-        const stream = await this.ai.models.generateContentStream({
-          model: this.model,
-          contents: this.context,
-          config: {
-            systemInstruction: this.systemPrompt(),
-            tools: [{ functionDeclarations: toolDeclarations }],
-            abortSignal: signal,
-          },
-        });
-
-        const parts: Part[] = [];
-        let finishReason: string | undefined;
-        for await (const chunk of stream) {
-          const candidate = chunk.candidates?.[0];
-          for (const part of candidate?.content?.parts ?? []) {
-            // Keep every part exactly as sent: Gemini needs its thought signatures back.
-            parts.push(part);
-            if (part.text && !part.thought) hooks.onEvent({ type: "text", delta: part.text });
-          }
-          if (candidate?.finishReason) finishReason = String(candidate.finishReason);
-          if (chunk.usageMetadata?.promptTokenCount) this.promptTokens = chunk.usageMetadata.promptTokenCount;
-        }
-        hooks.onEvent({ type: "usage", promptTokens: this.promptTokens });
-
-        if (parts.length === 0) {
-          const note = `(Gemini sent back an empty reply${finishReason ? `, reason: ${finishReason}` : ""}. Try rephrasing.)`;
-          hooks.onEvent({ type: "text", delta: note });
-          return [{ text: note }];
-        }
-        return parts;
+        return await this.streamOnce(hooks, signal);
       } catch (err) {
         if (signal.aborted) throw err;
-        const friendly = classifyError(err);
+        const provider = this.safeProvider();
+        const friendly = this.classify(err, provider);
 
-        // Out of daily quota, or the model doesn't exist for this key: retrying won't help,
+        // Out of daily quota, or the model doesn't exist: retrying won't help,
         // but the fallback model has its own quota, so switch to it once.
         if ((friendly.kind === "quota_exhausted" || friendly.kind === "model_not_found") && this.canFallBack(switched)) {
           hooks.onEvent({ type: "model_switch", from: this.model, to: this.fallbackModel!, reason: friendly.title });
@@ -217,9 +308,9 @@ How to reply:
           attempt = 0;
           continue;
         }
-        if (!friendly.retryable) throw err;
+        if (!friendly.retryable) throw Object.assign(new Error(friendly.title), { friendly });
 
-        // Wait as long as the server asked (if it said, and it's under a minute), else back off: 2s, 4s, 8s, 16s.
+        // Wait as long as the server asked (if under a minute), else back off: 2s, 4s, 8s, 16s.
         const asked = friendly.retryAfterSec && friendly.retryAfterSec <= 60 ? friendly.retryAfterSec : undefined;
         if (attempt < MAX_ATTEMPTS) {
           const waitSec = asked ?? Math.min(30, 2 ** attempt) + Math.random();
@@ -235,13 +326,19 @@ How to reply:
           attempt = 0;
           continue;
         }
-        throw err;
+        throw Object.assign(new Error(friendly.title), { friendly });
       }
     }
   }
 
+  /** The fallback is a Gemini model, so only use it while on Gemini. */
   private canFallBack(alreadySwitched: boolean): boolean {
-    return !alreadySwitched && Boolean(this.fallbackModel) && this.fallbackModel !== this.model;
+    return (
+      !alreadySwitched &&
+      Boolean(this.fallbackModel) &&
+      this.fallbackModel !== this.model &&
+      !this.model.includes("/")
+    );
   }
 
   /** Replace the history with a summary, to free up the context window. */
@@ -249,43 +346,36 @@ How to reply:
     if (this.context.length === 0) return { status: "done" };
     hooks.onEvent({ type: "compacting" });
     try {
-      const contents: Content[] = this.context.map((c) => ({ ...c, parts: [...(c.parts ?? [])] }));
-      const last = contents.at(-1);
-      if (last?.role === "user") last.parts = [...(last.parts ?? []), { text: COMPACT_PROMPT }];
-      else contents.push({ role: "user", parts: [{ text: COMPACT_PROMPT }] });
-
-      const res = await this.ai.models.generateContent({
-        model: this.model,
-        contents,
-        config: {
-          systemInstruction: this.systemPrompt(),
-          tools: [{ functionDeclarations: toolDeclarations }],
-          toolConfig: { functionCallingConfig: { mode: FunctionCallingConfigMode.NONE } },
-          abortSignal: signal,
-        },
-      });
-      const summary = res.text?.trim();
-      if (!summary) throw new Error("Gemini returned an empty summary.");
+      // If the last message is from the user (e.g. tool results), the summary request merges into it.
+      const last = this.context.at(-1);
+      let reply: Extract<Message, { role: "assistant" }>;
+      if (last?.role === "user") {
+        const saved = last.content;
+        last.content = [...saved, { type: "text", text: COMPACT_PROMPT }];
+        try {
+          reply = await this.streamOnce(hooks, signal, { toolChoice: "none", silent: true });
+        } finally {
+          last.content = saved;
+        }
+      } else {
+        reply = await this.streamOnce(hooks, signal, { toolChoice: "none", extraUser: COMPACT_PROMPT });
+      }
+      const summary = reply.content
+        .filter((p): p is Extract<AssistantPart, { type: "text" }> => p.type === "text")
+        .map((p) => p.text)
+        .join("")
+        .trim();
+      if (!summary) throw new Error("The model returned an empty summary.");
       this.context = [
-        { role: "user", parts: [{ text: `Summary of our earlier conversation (compacted to save space):\n\n${summary}` }] },
-        { role: "model", parts: [{ text: "Got it. I have the context and will continue from here." }] },
+        { role: "user", content: [{ type: "text", text: `Summary of our earlier conversation (compacted to save space):\n\n${summary}` }] },
+        { role: "assistant", content: [{ type: "text", text: "Got it. I have the context and will continue from here." }] },
       ];
       this.promptTokens = 0;
       hooks.onEvent({ type: "compacted" });
       return { status: "done" };
     } catch (err) {
       if (signal.aborted) return { status: "aborted" };
-      return { status: "error", error: classifyError(err) };
-    }
-  }
-
-  /** Check that a key works (and the model exists) before saving it. */
-  static async checkKey(apiKey: string, model: string): Promise<FriendlyError | null> {
-    try {
-      await new GoogleGenAI({ apiKey }).models.get({ model });
-      return null;
-    } catch (err) {
-      return classifyError(err);
+      return { status: "error", error: this.classify(err, this.safeProvider()) };
     }
   }
 }

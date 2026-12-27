@@ -1,10 +1,10 @@
 import { readFile, writeFile, mkdir, stat } from "node:fs/promises";
 import { exec } from "node:child_process";
 import path from "node:path";
-import type { FunctionDeclaration } from "@google/genai";
+import type { ToolResult, ToolSpec } from "./types.js";
 
-/** The tool menu Gemini sees. Descriptions tell the model when to use each one. */
-export const toolDeclarations: FunctionDeclaration[] = [
+/** The built-in tool menu. Descriptions tell the model when to use each one. */
+const declarations: { name: string; description: string; parametersJsonSchema: Record<string, unknown> }[] = [
   {
     name: "read_file",
     description: "Read a text file and return its contents. Always read a file before editing it.",
@@ -52,16 +52,11 @@ export const toolDeclarations: FunctionDeclaration[] = [
   },
 ];
 
-export interface ToolResult {
-  ok: boolean;
-  output: string;
-}
-
 const MAX_OUTPUT_CHARS = 30_000;
 const MAX_READ_BYTES = 2 * 1024 * 1024;
 const BASH_TIMEOUT_MS = 120_000;
 
-function truncate(text: string): string {
+export function truncate(text: string): string {
   if (text.length <= MAX_OUTPUT_CHARS) return text;
   const head = text.slice(0, MAX_OUTPUT_CHARS * 0.7);
   const tail = text.slice(-MAX_OUTPUT_CHARS * 0.3);
@@ -115,8 +110,8 @@ function runBash(command: string, cwd: string, signal: AbortSignal): Promise<Too
   });
 }
 
-/** Actually run a tool on this machine. Never throws: errors come back as text for the model. */
-export async function runTool(
+/** Actually run a built-in tool on this machine. Never throws: errors come back as text for the model. */
+async function runBuiltinTool(
   name: string,
   args: Record<string, unknown>,
   ctx: { cwd: string; signal: AbortSignal },
@@ -162,3 +157,13 @@ export async function runTool(
     return { ok: false, output: `Error: ${e.message}` };
   }
 }
+
+/** The four built-in tools, in the same shape extensions use. */
+export const builtinTools: ToolSpec[] = declarations.map((d) => ({
+  name: d.name,
+  description: d.description,
+  parameters: d.parametersJsonSchema,
+  needsApproval: (args: Record<string, unknown>, cwd: string) => needsApproval(d.name, args, cwd),
+  execute: (args: Record<string, unknown>, ctx: { cwd: string; signal: AbortSignal }): Promise<ToolResult> => runBuiltinTool(d.name, args, ctx),
+  source: "built-in",
+}));

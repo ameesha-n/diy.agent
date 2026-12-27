@@ -4,7 +4,9 @@ import stringWidth from "string-width";
 import { stripVTControlCharacters } from "node:util";
 import os from "node:os";
 import { Agent, type AgentEvent, type Approval } from "../agent.js";
-import { CONFIG_PATH, saveConfig, type Config } from "../config.js";
+import { CONFIG_PATH, DEFAULT_MODEL, saveConfig, type Config } from "../config.js";
+import { EXTENSIONS_DIR, type Registry } from "../extensions.js";
+import { checkGeminiKey } from "../providers/gemini.js";
 import { brand, renderBanner, renderMarkdown } from "../format.js";
 import type { FriendlyError } from "../errors.js";
 import { VERSION } from "../version.js";
@@ -39,6 +41,7 @@ const COMMANDS = [
   { name: "/model", desc: "Show or switch model: /model <name>" },
   { name: "/auto", desc: "Toggle running commands without asking" },
   { name: "/key", desc: "Set a new Gemini API key" },
+  { name: "/extensions", desc: "List extensions, their tools, commands and providers" },
   { name: "/exit", desc: "Quit diy.agent" },
 ];
 
@@ -53,7 +56,12 @@ const toolLabel: Record<string, string> = { read_file: "Read", write_file: "Writ
 
 function toolArgSummary(name: string, args: Record<string, unknown>): string {
   if (name === "bash") return String(args.command ?? "");
-  return String(args.path ?? "");
+  if (typeof args.path === "string") return args.path;
+  // Extension tools: show their arguments briefly, e.g. url=https://example.com
+  const text = Object.entries(args)
+    .map(([k, v]) => `${k}=${typeof v === "string" ? v : JSON.stringify(v)}`)
+    .join(" ");
+  return text.length > 100 ? text.slice(0, 100) + "…" : text;
 }
 
 function toolPreview(name: string, ok: boolean, output: string): string {
@@ -211,27 +219,39 @@ function ItemView({ item, cwd, model }: { item: Item; cwd: string; model: string
 
 export interface AppProps {
   config: Config;
+  registry: Registry;
   cwd: string;
   autoApprove: boolean;
   initialPrompt?: string;
 }
 
-export function App({ config, cwd, autoApprove, initialPrompt }: AppProps) {
+export function App({ config, registry, cwd, autoApprove, initialPrompt }: AppProps) {
   const { exit } = useApp();
   const { columns, rows } = useWindowSize();
 
   const agentRef = useRef<Agent>(
-    new Agent({ apiKey: config.apiKey ?? "", model: config.model, fallbackModel: config.fallbackModel, cwd, autoApprove }),
+    new Agent({ registry, model: config.model, fallbackModel: config.fallbackModel, cwd, autoApprove }),
   );
   const agent = agentRef.current;
 
   const nextId = useRef(1);
-  const [items, setItems] = useState<Item[]>([{ id: 0, kind: "banner" }]);
+  const [items, setItems] = useState<Item[]>(() => {
+    const start: Item[] = [{ id: 0, kind: "banner" }];
+    if (registry.loaded.length) {
+      start.push({ id: nextId.current++, kind: "info", text: `Extensions loaded: ${registry.loaded.map((e) => e.name).join(", ")}  (see /extensions)` });
+    }
+    for (const problem of registry.problems) start.push({ id: nextId.current++, kind: "warn", text: `Extension problem: ${problem}` });
+    return start;
+  });
+  const allCommands = [
+    ...COMMANDS,
+    ...[...registry.commands.values()].map((c) => ({ name: `/${c.name}`, desc: c.description })),
+  ];
   const push = useCallback((item: NewItem) => {
     setItems((prev) => [...prev, { ...item, id: nextId.current++ } as Item]);
   }, []);
 
-  const [mode, setMode] = useState<"chat" | "key">(config.apiKey ? "chat" : "key");
+  const [mode, setMode] = useState<"chat" | "key">(config.apiKey || config.model.includes("/") ? "chat" : "key");
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<Status | null>(null);
   const [streamText, setStreamText] = useState("");
@@ -305,6 +325,9 @@ export function App({ config, cwd, autoApprove, initialPrompt }: AppProps) {
         case "compacting":
           setStatus({ text: "Compacting the conversation" });
           break;
+        case "warn":
+          push({ kind: "warn", text: e.text });
+          break;
         case "compacted":
           setTokens(0);
           push({ kind: "info", text: "Conversation compacted into a summary to free up space." });
@@ -365,7 +388,7 @@ export function App({ config, cwd, autoApprove, initialPrompt }: AppProps) {
     async (key: string) => {
       setBusy(true);
       setStatus({ text: "Checking your key" });
-      const problem = await Agent.checkKey(key, agent.model);
+      const problem = await checkGeminiKey(key, agent.model.includes("/") ? DEFAULT_MODEL : agent.model);
       setBusy(false);
       setStatus(null);
       if (problem && (problem.kind === "invalid_key" || problem.kind === "permission")) {
@@ -373,7 +396,7 @@ export function App({ config, cwd, autoApprove, initialPrompt }: AppProps) {
         return;
       }
       saveConfig({ apiKey: key });
-      agent.setApiKey(key);
+      config.apiKey = key;
       config.keySource = "file";
       setMode("chat");
       push({ kind: "success", text: `Key saved to ${shortPath(CONFIG_PATH)}. You're all set!` });
@@ -394,7 +417,7 @@ export function App({ config, cwd, autoApprove, initialPrompt }: AppProps) {
             kind: "info",
             text: [
               "Commands:",
-              ...COMMANDS.map((c) => `  ${c.name.padEnd(10)} ${c.desc}`),
+              ...allCommands.map((c) => `  ${c.name.padEnd(12)} ${c.desc}`),
               "",
               "Keys: Enter send · ↑↓ history · Esc or Ctrl+C interrupt · Ctrl+C twice to quit · Tab complete a command",
               `Working folder: ${shortPath(cwd)}`,
@@ -423,7 +446,17 @@ export function App({ config, cwd, autoApprove, initialPrompt }: AppProps) {
         }
         case "/model":
           if (!arg) {
-            push({ kind: "info", text: `Current model: ${agent.model}\nSwitch with /model <name>, for example /model gemini-3.5-flash-lite` });
+            const others = [...registry.providers.values()].filter((p) => p.name !== "gemini");
+            push({
+              kind: "info",
+              text: [
+                `Current model: ${agent.model}`,
+                "Switch with /model <name>, for example /model gemini-3.5-flash-lite",
+                ...(others.length
+                  ? ["", "Models from extensions use provider/model:", ...others.map((p) => `  ${p.name}/${p.models?.[0] ?? "<model>"}   (${p.label ?? p.name}, from ${p.source})`)]
+                  : []),
+              ].join("\n"),
+            });
           } else {
             agent.model = arg;
             setModel(arg);
@@ -443,15 +476,55 @@ export function App({ config, cwd, autoApprove, initialPrompt }: AppProps) {
           setMode("key");
           push({ kind: "info", text: "Paste your new Gemini API key and press Enter (Esc to cancel)." });
           break;
+        case "/extensions": {
+          const ext = (source?: string) => source !== "built-in";
+          const tools = [...registry.tools.values()].filter((t) => ext(t.source));
+          const commands = [...registry.commands.values()];
+          const providers = [...registry.providers.values()].filter((p) => ext(p.source));
+          push({
+            kind: "info",
+            text: [
+              registry.loaded.length
+                ? `Extensions: ${registry.loaded.map((e) => e.name).join(", ")}`
+                : `No extensions loaded. Put .js files in ${shortPath(EXTENSIONS_DIR)} to add some.`,
+              ...(tools.length ? ["", "Tools:", ...tools.map((t) => `  ${t.name.padEnd(16)} ${t.source}`)] : []),
+              ...(commands.length ? ["", "Commands:", ...commands.map((c) => `  /${c.name.padEnd(15)} ${c.source}`)] : []),
+              ...(providers.length ? ["", "Providers:", ...providers.map((p) => `  ${p.name.padEnd(16)} ${p.source}`)] : []),
+              ...(registry.beforeToolCall.length + registry.afterToolCall.length
+                ? ["", "Hooks:", ...registry.beforeToolCall.map((h) => `  beforeToolCall   ${h.source}`), ...registry.afterToolCall.map((h) => `  afterToolCall    ${h.source}`)]
+                : []),
+              ...(registry.problems.length ? ["", "Problems:", ...registry.problems.map((p) => `  ${p}`)] : []),
+            ].join("\n"),
+          });
+          break;
+        }
         case "/exit":
         case "/quit":
           exit();
           break;
-        default:
-          push({ kind: "warn", text: `Unknown command ${cmd}. Type /help to see commands.` });
+        default: {
+          const custom = registry.commands.get((cmd ?? "").slice(1));
+          if (!custom) {
+            push({ kind: "warn", text: `Unknown command ${cmd}. Type /help to see commands.` });
+            break;
+          }
+          try {
+            await custom.run(arg, {
+              cwd,
+              model: agent.model,
+              print: (text) => push({ kind: "info", text: String(text) }),
+              send: (prompt) => {
+                push({ kind: "user", text: String(prompt) });
+                void runTask(String(prompt));
+              },
+            });
+          } catch (err) {
+            push({ kind: "error", title: `/${custom.name} failed (${custom.source} extension).`, hint: (err as Error).message });
+          }
+        }
       }
     },
-    [agent, cwd, exit, onEvent, push, showError],
+    [agent, allCommands, cwd, exit, onEvent, push, registry, runTask, showError],
   );
 
   // ----- submitting the input line -----
@@ -535,7 +608,7 @@ export function App({ config, cwd, autoApprove, initialPrompt }: AppProps) {
       return;
     }
     if (key.tab) {
-      const matches = COMMANDS.filter((c) => c.name.startsWith(input));
+      const matches = allCommands.filter((c) => c.name.startsWith(input));
       if (input.startsWith("/") && matches.length === 1) {
         setInput(matches[0]!.name + " ");
         setCursor(matches[0]!.name.length + 1);
@@ -611,7 +684,7 @@ export function App({ config, cwd, autoApprove, initialPrompt }: AppProps) {
   const shown = mode === "key" ? "•".repeat(input.length) : input;
   const suggestions =
     mode === "chat" && !busy && input.startsWith("/") && !input.includes(" ")
-      ? COMMANDS.filter((c) => c.name.startsWith(input))
+      ? allCommands.filter((c) => c.name.startsWith(input))
       : [];
   const boxWidth = Math.max(40, Math.min(columns, 120));
 
